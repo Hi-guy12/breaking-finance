@@ -1,0 +1,586 @@
+# Breaking-Finance-
+import requests
+import traceback
+import os
+import re
+from docx import Document
+
+
+# ----------------------------------------------------
+# SEC HEADERS
+# ----------------------------------------------------
+SEC_HEADERS = {
+    "User-Agent": "HyattLoweBot/1.0 (Hyatt.Lowe@outlook.com) on Windows; research",
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+# ----------------------------------------------------
+# STATEMENT TITLES & KEYWORDS
+# ----------------------------------------------------
+INCOME_NAMES = [
+    "consolidated statements of operations",
+    "consolidated statement of operations",
+    "statement of operations",
+    "statements of operations",
+    "consolidated statement of income",
+    "consolidated statements of income",
+    
+]
+
+CASH_FLOW_NAMES = [
+    "consolidated statements of cash flows",
+    "consolidated statement of cash flows",
+    "statement of cash flows",
+    "statements of cash flows",
+]
+
+
+
+
+CASH_FLOW_KEYWORDS = [
+    "net cash provided by operating activities",
+    "net cash used in operating activities",
+    "operating activities",
+    "investing activities",
+    "financing activities",
+    "cash and cash equivalents",
+    "cash provided by",
+    "cash used in",
+]
+
+
+BALANCE_SHEET_KEYWORDS = [
+    "total assets",
+    "total liabilities",
+    "stockholders' equity",
+    "shareholders' equity"
+    "total liabilites and shareholders' equity",
+    "other assets", 
+    "other current assets"
+]
+
+
+
+FORBIDDEN_TABLE_WORDS = [
+    "table ",            # catches "Table 1", "Table 2", etc.
+    "key indicators",
+    "key metrics",
+    "selected financial data",
+    "summary"
+]
+
+
+TOC_KEYWORDS = [
+    "report of independent registered public accounting firm",
+    "consolidated balance sheets",
+    "consolidated statements of operations",
+    "consolidated statements of comprehensive income",
+    "consolidated statements of stockholders' equity",
+    "consolidated statements of cash flows",
+    "notes to consolidated financial statements",
+    "summary",
+    "selected financial data",
+    "table 5",
+    "change %",
+    "table 8"
+    
+]
+
+
+# ----------------------------------------------------
+# TICKER → CIK LOOKUP
+# ----------------------------------------------------
+def get_cik_from_ticker(ticker):
+    url = "https://www.sec.gov/files/company_tickers.json"
+    resp = requests.get(url, headers=SEC_HEADERS)
+    data = resp.json()
+
+    ticker = ticker.lower()
+    for entry in data.values():
+        if entry["ticker"].lower() == ticker:
+            return f"{entry['cik_str']:010d}"
+    return None
+
+
+# ----------------------------------------------------
+
+
+# HTML CLEANING
+# ----------------------------------------------------
+def clean_html_for_matching(s):
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = s.replace("&nbsp;", " ").replace("\xa0", " ").replace("&#160;", " ")
+    s = re.sub(r"\s+", " ", s)
+    return s.strip().lower()
+
+
+def clean_full_text(lines):
+    text = "\n".join(lines)
+    text = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.DOTALL)
+    text = re.sub(r'style="[^"]*"', " ", text) 
+    text = re.sub(r"<ix:[^>]+>", " ", text)
+    text = re.sub(r"</ix:[^>]+>", " ", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+
+
+
+# ----------------------------------------------------
+# DOWNLOAD LATEST 10-K
+# ----------------------------------------------------
+def download_latest_10k(cik, ticker, out_folder="filings"):
+    os.makedirs(out_folder, exist_ok=True)
+
+    url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+
+    try:
+        resp = requests.get(url, headers=SEC_HEADERS)
+        data = resp.json()
+
+        recent = data["filings"]["recent"]
+        forms = recent["form"]
+        accession_nums = recent["accessionNumber"]
+        docs = recent["primaryDocument"]
+
+        for form, acc, doc in zip(forms, accession_nums, docs):
+            if form != "10-K":
+                continue
+
+            acc_clean = acc.replace("-", "")
+            filing_url = (
+                f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_clean}/{doc}"
+            )
+
+            filename = f"{ticker.upper()}_10K.html"
+            file_path = os.path.join(out_folder, filename)
+
+            print("Downloading:", filing_url)
+            r = requests.get(filing_url, headers=SEC_HEADERS)
+
+            if r.status_code == 200:
+                with open(file_path, "wb") as f:
+                    f.write(r.content)
+                print("✓ Downloaded 10-K:", filename)
+                return file_path
+            else:
+                print("Failed:", filing_url)
+
+    except Exception:
+        traceback.print_exc()
+
+    return None
+
+
+# ----------------------------------------------------
+# EXTRACT TABLES FROM HTML
+# ----------------------------------------------------
+def extract_tables(lines):
+    tables = []
+    i = 0
+    while i < len(lines):
+        if "<table" in lines[i].lower():
+            start = i
+            depth = 0
+            while i < len(lines):
+                ln = lines[i].lower()
+                if "<table" in ln:
+                    depth += 1
+                if "</table>" in ln:
+                    depth -= 1
+                    if depth == 0:
+                        tables.append((start, i))
+                        break
+                i += 1
+        i += 1
+    return tables
+
+
+# ----------------------------------------------------
+# FIND BALANCE SHEET
+# ----------------------------------------------------
+def find_balance_sheet(lines):
+    tables = extract_tables(lines)
+
+    for start, end in tables:
+        block = lines[start:end+1]
+        html = " ".join(block).lower()
+
+        cleaned_html = clean_html_for_matching(html)
+        if sum(kw in cleaned_html for kw in TOC_KEYWORDS) > 1:
+            continue
+
+        if any(bad in cleaned_html for bad in FORBIDDEN_TABLE_WORDS):
+            continue  
+
+
+
+
+        match_count = sum(kw in html for kw in BALANCE_SHEET_KEYWORDS)
+        if match_count < 2:
+            continue
+
+        numeric_cells = re.findall(r">[\s\(]*[\d,]{1,12}[\s\)]*</", html)
+        if len(numeric_cells) < 10:
+            continue
+
+        print(f"✓ Balance Sheet located at lines {start}-{end}")
+        return block, start, end
+
+    print("✗ Balance Sheet not found")
+    return None, None, None
+
+
+
+
+def debug_find_key_titles(lines):
+    targets = {
+        "AUDITOR_REPORT": "report of independent registered public accounting firm",
+        "INCOME_STATEMENT": "consolidated statement of income",
+        "COMPREHENSIVE_INCOME": "consolidated statement of comprehensive income",
+        "BALANCE_SHEET": "consolidated balance sheet",
+        "CASH_FLOW": "consolidated statement of cash flows"
+    }
+
+    print("\n===== DEBUG TITLE LOCATIONS =====")
+    for label, keyword in targets.items():
+        keyword_clean = keyword.lower()
+        for i, ln in enumerate(lines):
+            if keyword_clean in clean_html_for_matching(ln):
+                print(f"{label:25} found at line {i}")
+                break
+        else:
+            print(f"{label:25} NOT FOUND")
+    print("=================================\n")
+
+
+def _with_auditor_cutoff(lines, bal_start, name_list, global_cleaned=None):
+    """
+    NEW LOGIC:
+    1. Starting from balance sheet, search UPWARD to find auditor report.
+    2. Then search DOWNWARD from auditor report to balance sheet looking
+       for the FIRST title in name_list.
+    3. Return the line index of that title.
+    """
+
+    AUDITOR_MARKER = "report of independent registered public accounting firm"
+
+    # ------------------------------
+    # 1. SEARCH UPWARD TO FIND AUDITOR
+    # ------------------------------
+    auditor_line = None
+    for i in range(bal_start, -1, -1):  # search upward
+        cleaned = clean_html_for_matching(lines[i])
+        if AUDITOR_MARKER in cleaned:
+            auditor_line = i
+            break
+
+    if auditor_line is None:
+        print("✗ Auditor report not found above balance sheet.")
+        return None
+
+    # ------------------------------
+    # 2. SEARCH DOWNWARD FROM AUDITOR TO BALANCE SHEET
+    # ------------------------------
+    for i in range(auditor_line, len(lines)):
+        cleaned = clean_html_for_matching(lines[i])
+        for title in name_list:
+            if title in cleaned:
+                print(f"✓ Found title '{title}' at line {i}")
+                return i
+
+    print("✗ No matching title found between auditor and balance sheet.")
+    return None
+
+
+
+
+# ----------------------------------------------------
+# EXTRACT TABLE AFTER TITLE
+# ----------------------------------------------------
+def extract_table_after(lines, start_index, skip_range=None, extracted=None, title_names=None):
+    
+    if title_names is not None:
+        cleaned = clean_html_for_matching(lines[start_index])
+        if not any(title == cleaned for title in title_names):
+            return None, None, None
+    
+    
+    
+    for i in range(start_index, len(lines)):
+        if "<table" in lines[i].lower():
+            depth = 0
+            block = []
+            for j in range(i, len(lines)):
+                ln = lines[j]
+                block.append(ln)
+
+                if "<table" in ln.lower():
+                    depth += 1
+                if "</table>" in ln.lower():
+                    depth -= 1
+                    if depth == 0:
+
+   # --- NEW: Reject comprehensive income for INCOME_NAMES ---
+                        if title_names == INCOME_NAMES:
+                            html = " ".join(block).lower()
+                            if "comprehensive income" in html and "other comprehensive" in html:
+                                # This is a comprehensive income table, skip it
+                                i = j
+                                break
+
+
+
+
+                        # --- NEW: Reject if this range overlaps a table we've already used ---
+                        if extracted is not None:
+                            overlap = False
+                            for (used_start, used_end) in extracted:
+                                # Check for overlap
+                                if not (j < used_start or i > used_end):
+                                    overlap = True
+                                    break
+
+                            if overlap:
+                                # Skip this table and continue searching further down
+                                i = j   # jump past this table
+                                break   # move to next outer-loop iteration
+
+
+                        if skip_range:
+                            skip_start, skip_end = skip_range
+                            if not (j < skip_start or i > skip_end):
+                                break
+
+                        html = " ".join(block).lower()
+                        cleaned_html = clean_html_for_matching(html)
+
+                        if sum(kw in cleaned_html for kw in TOC_KEYWORDS) > 1:
+                            break
+
+                        numbers = re.findall(r">[\s\(]*[\d,]{1,12}[\s\)]*</", html)
+                        if len(numbers) < 5:
+                            break
+                        
+                        if title_names == CASH_FLOW_NAMES:
+                            if not any(kw in cleaned_html for kw in CASH_FLOW_KEYWORDS):
+                                # Not a real cash flow table → continue scanning
+                                i = j
+                                break
+
+                        
+
+                        return block, i, j
+    return None, None, None
+
+
+# ----------------------------------------------------
+# SAVE TEXT TO WORD
+# ----------------------------------------------------
+def save_text_to_word(text, ticker, label, out_folder):
+    os.makedirs(out_folder, exist_ok=True)
+    filename = f"{ticker.upper()}_{label}.docx"
+    filepath = os.path.join(out_folder, filename)
+
+    doc = Document()
+    doc.add_paragraph(text)
+    doc.save(filepath)
+
+    print(f"✓ Saved {filepath}")
+    return filepath
+
+
+# ----------------------------------------------------
+# MERGE DOCUMENTS
+# ----------------------------------------------------
+def merge_statements(balance_path, income_path, cashflow_path, output_path):
+    merged = Document()
+
+    def append_doc(doc_path):
+        doc = Document(doc_path)
+        for element in doc.element.body:
+            merged.element.body.append(element)
+
+    append_doc(balance_path)
+    append_doc(income_path)
+    append_doc(cashflow_path)
+
+    merged.save(output_path)
+    print(f"✓ Merged statements saved → {output_path}")
+
+
+def save_full_html_to_word(raw_html, out_path):
+    """
+    Save cleaned full HTML with line numbers for debugging title searching.
+    MUCH FASTER: writes all lines in one paragraph instead of thousands.
+    """
+    from docx import Document
+    import re
+
+    # --- Remove scripts & styles ---
+    text = re.sub(r"<script[^>]*>.*?</script>", " ", raw_html, flags=re.DOTALL)
+    text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.DOTALL)
+
+    # --- Remove inline XBRL tags ---
+    text = re.sub(r"<ix:[^>]+>", " ", text)
+    text = re.sub(r"</ix:[^>]+>", " ", text)
+
+    # --- Remove all non-table HTML tags ---
+    text = re.sub(
+        r"</?(?!table|tr|td|th\b)[^>]+>",
+        " ",
+        text
+    )
+
+    # --- Normalize whitespace ---
+    text = text.replace("&nbsp;", " ").replace("\xa0", " ").replace("&#160;", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # --- Split into lines with line numbers ---
+    split_lines = text.replace("><", ">\n<").split("\n")
+
+    numbered = []
+    for i, ln in enumerate(split_lines):
+        cleaned = clean_html_for_matching(ln)
+        numbered.append(f"{i}: {cleaned}")
+
+    # --- FAST WRITE: one big paragraph instead of thousands ---
+    joined = "\n".join(numbered)
+
+    doc = Document()
+    doc.add_paragraph(joined)
+    doc.save(out_path)
+
+    print(f"✓ FULL HTML (stripped + line numbers) saved to: {out_path}")
+
+
+
+
+
+# ----------------------------------------------------
+# SAVE RAW BLOCK TO WORD
+# ----------------------------------------------------
+def save_raw_block_to_word(block_lines, ticker, label, out_folder):
+    """Save the raw HTML block (joined) into a .docx for inspection."""
+    os.makedirs(out_folder, exist_ok=True)
+    raw = "\n".join(block_lines)
+    filepath = os.path.join(out_folder, f"{ticker.upper()}_{label}_RAW.docx")
+    doc = Document()
+    doc.add_paragraph(raw)
+    doc.save(filepath)
+    print(f"✓ Saved raw HTML block → {filepath}")
+    return filepath
+
+def save_stripped_block_to_word(block_lines, ticker, label, out_folder):
+    """Save the cleaned/stripped text (what matching uses) into a .docx."""
+    os.makedirs(out_folder, exist_ok=True)
+    text = clean_html_for_matching(" ".join(block_lines))
+    filepath = os.path.join(out_folder, f"{ticker.upper()}_{label}_STRIPPED.docx")
+    doc = Document()
+    doc.add_paragraph(text)
+    doc.save(filepath)
+    print(f"✓ Saved stripped text block → {filepath}")
+    return filepath
+
+# ----------------------------------------------------
+# MAIN
+# ----------------------------------------------------
+def main():
+    print("=== SEC Financial Statement Extractor ===")
+    ticker = input("Enter ticker symbol: ").upper().strip()
+
+    cik = get_cik_from_ticker(ticker)
+    if not cik:
+        print(f"Error: Could not find CIK for '{ticker}'")
+        return
+
+    print(f"✓ Ticker {ticker} → CIK {cik}")
+
+    filing_path = download_latest_10k(cik, ticker)
+    if not filing_path:
+        print("Could not download 10-K.")
+        return
+
+    raw = open(filing_path, "r", encoding="utf-8", errors="ignore").read()
+    raw = re.sub(r'style="[^"]*"', "", raw)
+    lines = raw.replace("><", ">\n<").split("\n")
+
+    out_dir = filing_path.replace(".html", "_STATEMENTS")
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Save the exact stripped lines used for title/table finding
+    save_raw_block_to_word(lines, ticker, "INPUT_STRIPPED_HTML", out_dir)
+    save_stripped_block_to_word(lines, ticker, "INPUT_STRIPPED_TEXT", out_dir)
+
+    extracted_ranges = []
+    global_cleaned = clean_html_for_matching(" ".join(lines))
+
+    # Save raw HTML
+    save_full_html_to_word(raw, os.path.join(out_dir, f"{ticker}_FULL_HTML.docx"))
+
+    # Balance sheet
+    bal_block, bal_start, bal_end = find_balance_sheet(lines)
+    if not bal_block:
+        print("Cannot extract financials without Balance Sheet anchor.")
+        return
+
+    # Income statement (using generic function)
+    income_line = _with_auditor_cutoff(lines, bal_start, INCOME_NAMES, global_cleaned)
+    if not income_line:
+        print("✗ Could not locate Income Statement title.")
+        return
+
+    inc_block, inc_start, inc_end = extract_table_after(
+        lines,
+        income_line,
+        skip_range=(bal_start, bal_end),
+        extracted=extracted_ranges,     
+        title_names=INCOME_NAMES
+
+    )
+    if inc_block:
+        extracted_ranges.append((inc_start, inc_end))
+    # Cash flow statement (using SAME logic as income)
+    cashflow_line = _with_auditor_cutoff(lines, bal_start, CASH_FLOW_NAMES, global_cleaned)
+    if not cashflow_line:
+        print("✗ Could not locate Cash Flow Statement title.")
+        return
+
+    cf_block, cf_start, cf_end = extract_table_after(
+    lines,
+    cashflow_line,
+    skip_range=(bal_start, bal_end),
+    extracted=extracted_ranges,
+    title_names=CASH_FLOW_NAMES
+
+    )
+    if cf_block:
+        extracted_ranges.append((cf_start, cf_end))
+
+
+    
+
+    # Save docs
+    balance_file = save_text_to_word(clean_full_text(bal_block), ticker, "balance", out_dir)
+    income_file = save_text_to_word(clean_full_text(inc_block), ticker, "income", out_dir)
+    cashflow_file = save_text_to_word(clean_full_text(cf_block), ticker, "cashflows", out_dir)
+
+    # Merge
+    merge_statements(
+        balance_file,
+        income_file,
+        cashflow_file,
+        os.path.join(out_dir, "Merged_Financial_Statements.docx")
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
